@@ -1,0 +1,20 @@
+{
+  "SchemaVersion": 1,
+  "MachineId": "cnc-01",
+  "RawBlockDurationSeconds": 10,
+  "RawMaxBlockSizeMiB": 16,
+  "TelemetryIntervalMs": 1000,
+  "FeatureWindowMs": 1000,
+  "HeartbeatIntervalSeconds": 60,
+  "MqttQoS": 1,
+  "MqttKeepAliveSeconds": 30,
+  "EnableLocalBuffer": true,
+  "EnableOfflineReplay": true,
+  "EnableAutoReconnect": true,
+  "RetryInitialDelaySeconds": 1,
+  "RetryMaxDelaySeconds": 60,
+  "LocalSpoolMaxGiB": 10,
+  "MinFreeDiskPercent": 15,
+  "RawUploadMode": "selected",
+  "EnableLocalDashboard": false
+}

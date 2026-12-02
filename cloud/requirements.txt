@@ -1,0 +1,2 @@
+boto3==1.44.15  # pinned to the Stage A reviewed release
+botocore==1.44.15

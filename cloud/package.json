@@ -1,0 +1,11 @@
+{
+  "name": "thinkalpha-cloud",
+  "version": "0.1.0",
+  "private": true,
+  "engines": { "node": "22.x" },
+  "dependencies": {
+    "@aws-sdk/client-dynamodb": "^3.750.0",
+    "@aws-sdk/client-s3": "^3.750.0",
+    "@aws-sdk/lib-dynamodb": "^3.750.0"
+  }
+}

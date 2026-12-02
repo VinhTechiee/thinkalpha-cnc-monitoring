@@ -1,0 +1,50 @@
+{
+ "Version": "2012-10-17",
+ "Statement": [
+  {
+   "Effect": "Allow",
+   "Action": "iot:Connect",
+   "Resource": "arn:aws:iot:ap-southeast-2:907813424745:client/cnc-01",
+   "Condition": {
+    "Bool": {
+     "iot:Connection.Thing.IsAttached": "true"
+    }
+   }
+  },
+  {
+   "Effect": "Allow",
+   "Action": "iot:Publish",
+   "Resource": [
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/thinkalpha/cnc-01/telemetry",
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/thinkalpha/cnc-01/status",
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/thinkalpha/cnc-01/alerts",
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/$aws/things/cnc-01/shadow/name/gateway-config/get",
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/$aws/things/cnc-01/shadow/name/gateway-config/update"
+   ]
+  },
+  {
+   "Effect": "Allow",
+   "Action": [
+    "iot:Subscribe",
+    "iot:Receive"
+   ],
+   "Resource": [
+    "arn:aws:iot:ap-southeast-2:907813424745:topicfilter/$aws/things/cnc-01/shadow/name/gateway-config/get/accepted",
+    "arn:aws:iot:ap-southeast-2:907813424745:topicfilter/$aws/things/cnc-01/shadow/name/gateway-config/get/rejected",
+    "arn:aws:iot:ap-southeast-2:907813424745:topicfilter/$aws/things/cnc-01/shadow/name/gateway-config/update/accepted",
+    "arn:aws:iot:ap-southeast-2:907813424745:topicfilter/$aws/things/cnc-01/shadow/name/gateway-config/update/rejected",
+    "arn:aws:iot:ap-southeast-2:907813424745:topicfilter/$aws/things/cnc-01/shadow/name/gateway-config/update/delta",
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/$aws/things/cnc-01/shadow/name/gateway-config/get/accepted",
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/$aws/things/cnc-01/shadow/name/gateway-config/get/rejected",
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/$aws/things/cnc-01/shadow/name/gateway-config/update/accepted",
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/$aws/things/cnc-01/shadow/name/gateway-config/update/rejected",
+    "arn:aws:iot:ap-southeast-2:907813424745:topic/$aws/things/cnc-01/shadow/name/gateway-config/update/delta"
+   ]
+  },
+  {
+   "Effect": "Allow",
+   "Action": "iot:AssumeRoleWithCertificate",
+   "Resource": "arn:aws:iot:ap-southeast-2:907813424745:rolealias/thinkalpha-edge-upload"
+  }
+ ]
+}

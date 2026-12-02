@@ -1,0 +1,33 @@
+{
+  "schema_version": 1,
+  "machine_id": "cnc-01",
+  "experiment_id": "exp-001",
+  "stream_id": "sync-01",
+  "block_seq": 0,
+  "tool_id": "tool-07",
+  "spindle_speed": 6000,
+  "feed_rate": 400,
+  "depth_of_cut": 1.0,
+  "width_of_cut": 3.0,
+  "start_utc": "2026-11-09T01:00:00.000000000Z",
+  "end_utc": "2026-11-09T01:00:00.001000000Z",
+  "first_sample_seq": 0,
+  "last_sample_seq": 1,
+  "sample_count": 2,
+  "nominal_sample_rate_hz": 1000,
+  "raw_key": "raw/v1/cnc-01/exp-001/sync-01/0.csv",
+  "raw_bytes": 209,
+  "raw_sha256": "5c0490e1bd1ef0848a3755ab7292449d347f6a24d51905ac90d4b301e82e4f00",
+  "channel_units": {
+    "Fx": "N",
+    "Fy": "N",
+    "Fz": "N",
+    "ax": "m/s^2",
+    "ay": "m/s^2",
+    "az": "m/s^2",
+    "acoustic": "V",
+    "temperature": "degC"
+  },
+  "daq_config_id": "synthetic-v1",
+  "feature_config_id": "baseline-v1"
+}

@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ThinkAlpha DAQ profiles v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["SchemaVersion", "Profiles"],
+  "properties": {
+    "SchemaVersion": {"type": "integer", "const": 1},
+    "Profiles": {"type": "array", "minItems": 1, "items": {"$ref": "#/$defs/profile"}}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+    "optionalId": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "intervalNs": {"type": ["integer", "null"], "minimum": 0, "maximum": 9007199254740991},
+    "channel": {"enum": ["Fx", "Fy", "Fz", "ax", "ay", "az", "acoustic", "temperature"]},
+    "range": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["Min", "Max"],
+      "properties": {"Min": {"type": "number"}, "Max": {"type": "number"}}
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "DaqConfigId", "MachineId", "SensorId", "StreamId", "StreamKind", "Enabled",
+        "DaqModel", "SampleRateHz", "Channels", "Unit", "SensorRange", "CalibrationId",
+        "CalibrationStatus", "CalibrationMatrix", "AntiAliasingCutoffHz", "TimestampToleranceNs",
+        "MaxSyncErrorNs", "ClockSourceId", "SyncGroupId"
+      ],
+      "properties": {
+        "DaqConfigId": {"$ref": "#/$defs/id"},
+        "MachineId": {"$ref": "#/$defs/id"},
+        "SensorId": {"$ref": "#/$defs/id"},
+        "StreamId": {"$ref": "#/$defs/id"},
+        "StreamKind": {"enum": ["synthetic", "force", "vibration", "acoustic", "temperature"]},
+        "Enabled": {"type": "boolean"},
+        "DaqModel": {"type": ["string", "null"], "minLength": 1},
+        "SampleRateHz": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "Channels": {
+          "type": "array",
+          "minItems": 1,
+          "uniqueItems": true,
+          "items": {"$ref": "#/$defs/channel"}
+        },
+        "Unit": {
+          "type": "object",
+          "propertyNames": {"$ref": "#/$defs/channel"},
+          "additionalProperties": {"enum": ["N", "m/s^2", "V", "Pa", "degC", null]}
+        },
+        "SensorRange": {
+          "type": ["object", "null"],
+          "propertyNames": {"$ref": "#/$defs/channel"},
+          "additionalProperties": {"$ref": "#/$defs/range"}
+        },
+        "CalibrationId": {"$ref": "#/$defs/optionalId"},
+        "CalibrationStatus": {"enum": ["unknown", "verified", "not-applicable"]},
+        "CalibrationMatrix": {
+          "type": ["array", "null"],
+          "minItems": 1,
+          "items": {"type": "array", "minItems": 1, "items": {"type": "number"}}
+        },
+        "AntiAliasingCutoffHz": {"type": ["number", "null"], "exclusiveMinimum": 0},
+        "TimestampToleranceNs": {"$ref": "#/$defs/intervalNs"},
+        "MaxSyncErrorNs": {"$ref": "#/$defs/intervalNs"},
+        "ClockSourceId": {"$ref": "#/$defs/optionalId"},
+        "SyncGroupId": {"$ref": "#/$defs/optionalId"}
+      },
+      "allOf": [
+        {
+          "if": {"properties": {"Enabled": {"const": true}}},
+          "then": {"properties": {
+            "SampleRateHz": {"type": "number"},
+            "TimestampToleranceNs": {"type": "integer"},
+            "Unit": {"additionalProperties": {"type": "string"}}
+          }}
+        },
+        {
+          "if": {"properties": {"CalibrationStatus": {"const": "verified"}}},
+          "then": {"properties": {"CalibrationId": {"$ref": "#/$defs/id"}}}
+        },
+        {
+          "if": {"properties": {"StreamKind": {"const": "synthetic"}}},
+          "then": {"properties": {
+            "DaqConfigId": {"const": "synthetic-v1"},
+            "SampleRateHz": {"const": 1000},
+            "TimestampToleranceNs": {"const": 0},
+            "Channels": {"const": ["Fx", "Fy", "Fz", "ax", "ay", "az", "acoustic", "temperature"]},
+            "Unit": {"const": {
+              "Fx": "N", "Fy": "N", "Fz": "N", "ax": "m/s^2", "ay": "m/s^2", "az": "m/s^2",
+              "acoustic": "V", "temperature": "degC"
+            }}
+          }}
+        },
+        {
+          "if": {"properties": {"StreamKind": {"const": "force"}}},
+          "then": {"properties": {
+            "Channels": {"const": ["Fx", "Fy", "Fz"]},
+            "Unit": {"const": {"Fx": "N", "Fy": "N", "Fz": "N"}}
+          }}
+        },
+        {
+          "if": {"properties": {"StreamKind": {"const": "vibration"}}},
+          "then": {"properties": {
+            "Channels": {"const": ["ax", "ay", "az"]},
+            "Unit": {"const": {"ax": "m/s^2", "ay": "m/s^2", "az": "m/s^2"}}
+          }}
+        },
+        {
+          "if": {"properties": {"StreamKind": {"const": "acoustic"}}},
+          "then": {"properties": {
+            "Channels": {"const": ["acoustic"]},
+            "Unit": {"enum": [{"acoustic": "V"}, {"acoustic": "Pa"}, {"acoustic": null}]}
+          }}
+        },
+        {
+          "if": {"properties": {"Enabled": {"const": true}, "Unit": {"const": {"acoustic": "Pa"}}}},
+          "then": {"properties": {"CalibrationStatus": {"const": "verified"}}}
+        },
+        {
+          "if": {"properties": {"StreamKind": {"const": "temperature"}}},
+          "then": {"properties": {
+            "Channels": {"const": ["temperature"]},
+            "Unit": {"const": {"temperature": "degC"}}
+          }}
+        }
+      ]
+    }
+  }
+}

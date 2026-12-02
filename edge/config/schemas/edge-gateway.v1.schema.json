@@ -1,0 +1,35 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ThinkAlpha edge gateway configuration v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "SchemaVersion", "MachineId", "RawBlockDurationSeconds", "RawMaxBlockSizeMiB",
+    "TelemetryIntervalMs", "FeatureWindowMs", "HeartbeatIntervalSeconds", "MqttQoS",
+    "MqttKeepAliveSeconds", "EnableLocalBuffer", "EnableOfflineReplay", "EnableAutoReconnect",
+    "RetryInitialDelaySeconds", "RetryMaxDelaySeconds", "LocalSpoolMaxGiB",
+    "MinFreeDiskPercent", "RawUploadMode", "EnableLocalDashboard"
+  ],
+  "properties": {
+    "SchemaVersion": {"type": "integer", "const": 1},
+    "MachineId": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+    "RawBlockDurationSeconds": {"type": "integer", "minimum": 1, "default": 10},
+    "RawMaxBlockSizeMiB": {"type": "integer", "minimum": 1, "maximum": 32, "default": 16},
+    "TelemetryIntervalMs": {"type": "integer", "minimum": 1, "default": 1000},
+    "FeatureWindowMs": {"type": "integer", "minimum": 1, "default": 1000},
+    "HeartbeatIntervalSeconds": {"type": "integer", "minimum": 1, "default": 60},
+    "MqttQoS": {"type": "integer", "const": 1},
+    "MqttKeepAliveSeconds": {"type": "integer", "minimum": 1, "default": 30},
+    "EnableLocalBuffer": {"type": "boolean", "default": true},
+    "EnableOfflineReplay": {"type": "boolean", "default": true},
+    "EnableAutoReconnect": {"type": "boolean", "default": true},
+    "RetryInitialDelaySeconds": {"type": "integer", "minimum": 1, "default": 1},
+    "RetryMaxDelaySeconds": {"type": "integer", "minimum": 1, "default": 60},
+    "LocalSpoolMaxGiB": {"type": "number", "exclusiveMinimum": 0, "default": 10},
+    "MinFreeDiskPercent": {"type": "number", "minimum": 0, "maximum": 100, "default": 15},
+    "RawUploadMode": {"enum": ["all", "selected", "on_event"], "default": "selected"},
+    "EnableLocalDashboard": {"type": "boolean", "default": false}
+  },
+  "if": {"properties": {"EnableOfflineReplay": {"const": true}}},
+  "then": {"properties": {"EnableLocalBuffer": {"const": true}}}
+}

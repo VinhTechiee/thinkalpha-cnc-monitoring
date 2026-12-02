@@ -1,0 +1,1088 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Transform: AWS::Serverless-2016-10-31
+Description: ThinkAlpha v1 ingestion with Architecture v2 operational monitoring
+Metadata:
+  AWSToolsMetrics:
+    AWSAgentToolkit: aws-cloudformation@3
+  com.aws.cloudformation.Context:
+    arch: Manifest S3 events use SQS and a validating worker. IoT v1 messages use a separate ingest Lambda and monitored status table.
+    must: [Preserve v1 keys and topics, retain ingestion data on stack replacement, restrict regional resources to Sydney.]
+    ref: [docs/architecture.md, docs/PARAMETERS_V2.md, docs/API_DESIGN.md]
+Parameters:
+  Environment:
+    Type: String
+    Default: dev
+    AllowedValues: [dev, prod]
+  ExistingDataBucketName:
+    Type: String
+    Default: ''
+    AllowedPattern: '^([a-z0-9][a-z0-9.-]{1,61}[a-z0-9])?$'
+    Description: Set only for a data bucket managed outside this stack.
+  DaqConfigs:
+    Type: String
+    Default: '{"synthetic-v1":{"sample_rate_hz":1000,"tolerance_ns":0,"channels":["Fx","Fy","Fz","ax","ay","az","acoustic","temperature"],"acoustic_unit":"V"}}'
+    Description: JSON object containing only approved v1 cloud DAQ profiles.
+  MaxFutureClockSkewSeconds:
+    Type: Number
+    Default: 5
+    AllowedValues: [0, 1, 2, 3, 4, 5, 10, 15, 30]
+  RawLambdaMemoryMB:
+    Type: Number
+    Default: 512
+    AllowedValues: [256, 512]
+    Description: The ThinkAlpha project rejects Lambda memory above 512 MB (observed 2026-12-01).
+  RawLambdaTimeoutSeconds:
+    Type: Number
+    Default: 60
+    AllowedValues: [30, 60, 90, 120]
+  TelemetryLambdaMemoryMB:
+    Type: Number
+    Default: 512
+    AllowedValues: [256, 512]
+  TelemetryLambdaTimeoutSeconds:
+    Type: Number
+    Default: 15
+    AllowedValues: [10, 15, 20, 30]
+  RawQueueBatchSize:
+    Type: Number
+    Default: 5
+    AllowedValues: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]
+  QueueVisibilityTimeoutSeconds:
+    Type: Number
+    Default: 360
+    AllowedValues: [180, 360, 540, 720, 900, 1800, 3600]
+  QueueMaxReceiveCount:
+    Type: Number
+    Default: 5
+    AllowedValues: [5, 6, 7, 8, 9, 10]
+  LogRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 3, 5, 7, 14, 30, 60, 90, 120, 180, 365]
+  EventRetentionDays:
+    Type: Number
+    Default: 30
+    AllowedValues: [1, 7, 14, 30, 60, 90, 180, 365]
+  EnableMonitoring:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  QueueAgeAlarmSeconds:
+    Type: Number
+    Default: 120
+    MinValue: 60
+    MaxValue: 86400
+  EnableOperationalAlerts:
+    Type: String
+    Default: 'true'
+    AllowedValues: ['true', 'false']
+  AlertEmail:
+    Type: String
+    Default: ''
+    NoEcho: true
+    AllowedPattern: '^$|^[^@\s]+@[^@\s]+\.[^@\s]+$'
+  OfflineThresholdSeconds:
+    Type: Number
+    Default: 180
+    AllowedValues: [60, 120, 180, 240, 300, 600, 900, 1800, 3600]
+  HealthCheckIntervalMinutes:
+    Type: Number
+    Default: 1
+    AllowedValues: [1, 2, 3, 5, 10]
+  AlertCooldownSeconds:
+    Type: Number
+    Default: 60
+    AllowedValues: [0, 30, 60, 120, 300, 600, 900, 1800, 3600]
+  MonitoredMachineIds:
+    Type: String
+    Default: cnc-01
+    AllowedPattern: '^[a-z0-9-]{1,64}(,[a-z0-9-]{1,64}){0,9}$'
+    Description: Comma-separated canonical machine IDs for the scheduled health check.
+  EnableTelemetryReadIndex:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  EnableBlockReadIndex:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  EnableHttpApi:
+    Type: String
+    Default: 'false'
+    AllowedValues: ['true', 'false']
+  ApiReaderGrants:
+    Type: String
+    Default: '{}'
+    MaxLength: 2000
+    Description: JSON map of approved same-project IAM unique principal IDs to canonical machine ID lists.
+  ApiCursorKey:
+    Type: String
+    Default: ''
+    NoEcho: true
+    AllowedPattern: '^([a-f0-9]{64})?$'
+    Description: Deployment-supplied random 32-byte key encoded as lowercase hex.
+  ApiMaxPageSize:
+    Type: Number
+    Default: 100
+    AllowedValues: [10, 25, 50, 100]
+Rules:
+  SydneyOnly:
+    Assertions:
+      - Assert: !Equals [!Ref 'AWS::Region', ap-southeast-2]
+        AssertDescription: ThinkAlpha regional resources require ap-southeast-2.
+  SafeRawQueueVisibility:
+    Assertions:
+      # Rules cannot compare numbers or multiply. The allowed timeout pairs enforce the ratio.
+      - Assert:
+          Fn::Or:
+            - Fn::Equals: [!Ref RawLambdaTimeoutSeconds, '30']
+            - Fn::And:
+                - Fn::Equals: [!Ref RawLambdaTimeoutSeconds, '60']
+                - Fn::Contains: [['360', '540', '720', '900', '1800', '3600'], !Ref QueueVisibilityTimeoutSeconds]
+            - Fn::And:
+                - Fn::Equals: [!Ref RawLambdaTimeoutSeconds, '90']
+                - Fn::Contains: [['540', '720', '900', '1800', '3600'], !Ref QueueVisibilityTimeoutSeconds]
+            - Fn::And:
+                - Fn::Equals: [!Ref RawLambdaTimeoutSeconds, '120']
+                - Fn::Contains: [['720', '900', '1800', '3600'], !Ref QueueVisibilityTimeoutSeconds]
+        AssertDescription: Raw queue visibility must be at least six times the Lambda timeout.
+  HttpApiReadiness:
+    RuleCondition: !Equals [!Ref EnableHttpApi, 'true']
+    Assertions:
+      - Assert: !And
+          - !Equals [!Ref EnableTelemetryReadIndex, 'true']
+          - !Equals [!Ref EnableBlockReadIndex, 'true']
+          - !Not [!Equals [!Ref ApiCursorKey, '']]
+          - !Not [!Equals [!Ref ApiReaderGrants, '{}']]
+        AssertDescription: The API requires both indexes, approved reader grants and a cursor key.
+Conditions:
+  CreateDataBucket: !Equals [!Ref ExistingDataBucketName, '']
+  MonitoringEnabled: !Equals [!Ref EnableMonitoring, 'true']
+  OperationalAlertsEnabled: !And [!Condition MonitoringEnabled, !Equals [!Ref EnableOperationalAlerts, 'true']]
+  AlertEmailConfigured: !And [!Condition OperationalAlertsEnabled, !Not [!Equals [!Ref AlertEmail, '']]]
+  HealthEveryMinute: !Equals [!Ref HealthCheckIntervalMinutes, '1']
+  TelemetryReadIndexEnabled: !Equals [!Ref EnableTelemetryReadIndex, 'true']
+  BlockReadIndexEnabled: !Equals [!Ref EnableBlockReadIndex, 'true']
+  HttpApiEnabled: !Equals [!Ref EnableHttpApi, 'true']
+Globals:
+  Function:
+    Runtime: python3.13
+    CodeUri: ../cloud/
+    MemorySize: 512
+    Architectures: [x86_64]
+Resources:
+  DeadLetterQueue:
+    Type: AWS::SQS::Queue
+    Properties:
+      QueueName: !Sub 'thinkalpha-${Environment}-block-dlq'
+      MessageRetentionPeriod: 1209600
+      SqsManagedSseEnabled: true
+      RedriveAllowPolicy:
+        redrivePermission: byQueue
+        sourceQueueArns:
+          - !Sub 'arn:${AWS::Partition}:sqs:${AWS::Region}:${AWS::AccountId}:thinkalpha-${Environment}-block-events'
+  BlockQueue:
+    Type: AWS::SQS::Queue
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Durable raw manifest ingestion with per-message retries.
+        must: [Keep visibility at least six times the raw Lambda timeout and use SSE-SQS.]
+    Properties:
+      QueueName: !Sub 'thinkalpha-${Environment}-block-events'
+      VisibilityTimeout: !Ref QueueVisibilityTimeoutSeconds
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+      RedrivePolicy:
+        deadLetterTargetArn: !GetAtt DeadLetterQueue.Arn
+        maxReceiveCount: !Ref QueueMaxReceiveCount
+  BlockQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Authenticate the raw bucket and enforce transport security on the raw queue.
+        must: [Grant S3 SendMessage only to the selected source bucket and project. SQS requires exactly one resource per statement.]
+    Properties:
+      Queues: [!Ref BlockQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt BlockQueue.Arn
+            Condition:
+              Bool: {aws:SecureTransport: 'false', aws:PrincipalIsAWSService: 'false'}
+          - Effect: Allow
+            Principal: {Service: s3.amazonaws.com}
+            Action: sqs:SendMessage
+            Resource: !GetAtt BlockQueue.Arn
+            Condition:
+              ArnEquals:
+                aws:SourceArn: !If [CreateDataBucket, !Sub 'arn:${AWS::Partition}:s3:::thinkalpha-${Environment}-data-${AWS::AccountId}-${AWS::Region}', !Sub 'arn:${AWS::Partition}:s3:::${ExistingDataBucketName}']
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+  DeadLetterQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Enforce transport security on the raw dead-letter queue.
+        must: [Keep one resource per statement for SQS.]
+    Properties:
+      Queues: [!Ref DeadLetterQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt DeadLetterQueue.Arn
+            Condition:
+              Bool: {aws:SecureTransport: 'false', aws:PrincipalIsAWSService: 'false'}
+  DataBucket:
+    Type: AWS::S3::Bucket
+    Condition: CreateDataBucket
+    DependsOn: BlockQueuePolicy
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      BucketName: !Sub 'thinkalpha-${Environment}-data-${AWS::AccountId}-${AWS::Region}'
+      VersioningConfiguration: {Status: Enabled}
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      NotificationConfiguration:
+        QueueConfigurations:
+          - Event: 's3:ObjectCreated:*'
+            Queue: !GetAtt BlockQueue.Arn
+            Filter:
+              S3Key:
+                Rules:
+                  - {Name: prefix, Value: manifests/v1/}
+                  - {Name: suffix, Value: .json}
+  DataBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Condition: CreateDataBucket
+    Properties:
+      Bucket: !Ref DataBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 's3:*'
+            Resource:
+              - !GetAtt DataBucket.Arn
+              - !Sub '${DataBucket.Arn}/*'
+            Condition:
+              Bool: {aws:SecureTransport: 'false'}
+          - Effect: Deny
+            Principal: '*'
+            Action: s3:PutObject
+            Resource:
+              - !Sub '${DataBucket.Arn}/raw/v1/*'
+              - !Sub '${DataBucket.Arn}/manifests/v1/*'
+            Condition:
+              StringNotEquals: {s3:if-none-match: '*'}
+  RawLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Bound raw processor log retention.
+        must: [Keep sample data and credentials out of logs.]
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/thinkalpha-${Environment}-process-block'
+      RetentionInDays: !Ref LogRetentionDays
+  TelemetryLogGroup:
+    Type: AWS::Logs::LogGroup
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Bound telemetry log retention.
+        must: [Keep MQTT payloads and credentials out of logs.]
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/thinkalpha-${Environment}-ingest-mqtt'
+      RetentionInDays: !Ref LogRetentionDays
+  RawFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Validate immutable v1 objects and persist idempotent block status.
+        must: [Keep the lease aligned to the timeout and retain partial batch failure reporting.]
+    DependsOn: RawLogGroup
+    Properties:
+      FunctionName: !Sub 'thinkalpha-${Environment}-process-block'
+      Handler: raw_processor.handler.lambda_handler
+      MemorySize: !Ref RawLambdaMemoryMB
+      Timeout: !Ref RawLambdaTimeoutSeconds
+      Environment:
+        Variables:
+          DATA_BUCKET: !If [CreateDataBucket, !Ref DataBucket, !Ref ExistingDataBucketName]
+          BLOCK_TABLE: !Ref Blocks
+          DAQ_CONFIGS: !Ref DaqConfigs
+          RAW_LAMBDA_TIMEOUT_SECONDS: !Ref RawLambdaTimeoutSeconds
+      Role: !GetAtt RawRole.Arn
+      Events:
+        Blocks:
+          Type: SQS
+          Properties:
+            Queue: !GetAtt BlockQueue.Arn
+            BatchSize: !Ref RawQueueBatchSize
+            FunctionResponseTypes: [ReportBatchItemFailures]
+  TelemetryFunction:
+    Type: AWS::Serverless::Function
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Preserve v1 telemetry and status ingestion with a retained async failure path.
+        must: [Use the broker receipt to check clock skew and stamp history TTL from first receipt.]
+    DependsOn: TelemetryLogGroup
+    Properties:
+      FunctionName: !Sub 'thinkalpha-${Environment}-ingest-mqtt'
+      Handler: telemetry_processor.handler.lambda_handler
+      MemorySize: !Ref TelemetryLambdaMemoryMB
+      Timeout: !Ref TelemetryLambdaTimeoutSeconds
+      Environment:
+        Variables:
+          EVENT_TABLE: !Ref Events
+          METADATA_TABLE: !Ref Metadata
+          MAX_FUTURE_CLOCK_SKEW_SECONDS: !Ref MaxFutureClockSkewSeconds
+          EVENT_RETENTION_DAYS: !Ref EventRetentionDays
+      Role: !GetAtt TelemetryRole.Arn
+      EventInvokeConfig:
+        MaximumEventAgeInSeconds: 300
+        MaximumRetryAttempts: 2
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt IngestFailureQueue.Arn
+  Blocks:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub 'thinkalpha-${Environment}-blocks'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: N}
+        - !If [BlockReadIndexEnabled, {AttributeName: experiment_pk, AttributeType: S}, !Ref 'AWS::NoValue']
+        - !If [BlockReadIndexEnabled, {AttributeName: experiment_order, AttributeType: S}, !Ref 'AWS::NoValue']
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes: !If
+        - BlockReadIndexEnabled
+        - - IndexName: BlocksByExperiment
+            KeySchema:
+              - {AttributeName: experiment_pk, KeyType: HASH}
+              - {AttributeName: experiment_order, KeyType: RANGE}
+            Projection:
+              ProjectionType: INCLUDE
+              NonKeyAttributes: [manifest]
+        - !Ref 'AWS::NoValue'
+  Events:
+    Type: AWS::DynamoDB::Table
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Deduplicate MQTT events and retain bounded history for new writes.
+        must: [Keep existing keys and set TTL only on the expires_at attribute.]
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub 'thinkalpha-${Environment}-events'
+      BillingMode: PAY_PER_REQUEST
+      TimeToLiveSpecification:
+        AttributeName: expires_at
+        Enabled: true
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+        - !If [TelemetryReadIndexEnabled, {AttributeName: telemetry_order, AttributeType: S}, !Ref 'AWS::NoValue']
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+      GlobalSecondaryIndexes: !If
+        - TelemetryReadIndexEnabled
+        - - IndexName: TelemetryByTime
+            KeySchema:
+              - {AttributeName: pk, KeyType: HASH}
+              - {AttributeName: telemetry_order, KeyType: RANGE}
+            Projection:
+              ProjectionType: INCLUDE
+              NonKeyAttributes: [payload, received_at_utc, expires_at]
+        - !Ref 'AWS::NoValue'
+  Metadata:
+    Type: AWS::DynamoDB::Table
+    DeletionPolicy: Retain
+    UpdateReplacePolicy: Retain
+    Properties:
+      TableName: !Sub 'thinkalpha-${Environment}-metadata'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - {AttributeName: pk, AttributeType: S}
+        - {AttributeName: sk, AttributeType: S}
+      KeySchema:
+        - {AttributeName: pk, KeyType: HASH}
+        - {AttributeName: sk, KeyType: RANGE}
+  RawRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: thinkalpha-ingest
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt RawLogGroup.Arn
+              - Effect: Allow
+                Action: [sqs:ReceiveMessage, sqs:DeleteMessage, sqs:GetQueueAttributes]
+                Resource: !GetAtt BlockQueue.Arn
+              - Effect: Allow
+                Action: s3:GetObject
+                Resource:
+                  - !If [CreateDataBucket, !Sub '${DataBucket.Arn}/raw/v1/*', !Sub 'arn:${AWS::Partition}:s3:::${ExistingDataBucketName}/raw/v1/*']
+                  - !If [CreateDataBucket, !Sub '${DataBucket.Arn}/manifests/v1/*', !Sub 'arn:${AWS::Partition}:s3:::${ExistingDataBucketName}/manifests/v1/*']
+              - Effect: Allow
+                Action: s3:GetObjectVersion
+                Resource: !If [CreateDataBucket, !Sub '${DataBucket.Arn}/manifests/v1/*', !Sub 'arn:${AWS::Partition}:s3:::${ExistingDataBucketName}/manifests/v1/*']
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:UpdateItem]
+                Resource: !GetAtt Blocks.Arn
+  TelemetryRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Scope writes, snapshot repair and async failure delivery to ThinkAlpha resources.
+        must: [Preserve the separate telemetry and raw principals.]
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: thinkalpha-ingest
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt TelemetryLogGroup.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt Events.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt Metadata.Arn
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt IngestFailureQueue.Arn
+  IngestFailureQueue:
+    Type: AWS::SQS::Queue
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Retain failed IoT actions and async Lambda or schedule invocations for review.
+        must: [Use SSE-SQS and keep the queue outside the raw ingestion event source.]
+    Properties:
+      QueueName: !Sub 'thinkalpha-${Environment}-ingest-failures'
+      MessageRetentionPeriod: 345600
+      SqsManagedSseEnabled: true
+  IngestFailureQueuePolicy:
+    Type: AWS::SQS::QueuePolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Require HTTPS and permit failed health-rule invocations from the exact schedule.
+        must: [Scope the EventBridge grant to the same project and health rule.]
+    Properties:
+      Queues: [!Ref IngestFailureQueue]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Deny
+            Principal: '*'
+            Action: 'sqs:*'
+            Resource: !GetAtt IngestFailureQueue.Arn
+            Condition:
+              Bool: {aws:SecureTransport: 'false', aws:PrincipalIsAWSService: 'false'}
+          - !If
+            - OperationalAlertsEnabled
+            - Effect: Allow
+              Principal: {Service: events.amazonaws.com}
+              Action: sqs:SendMessage
+              Resource: !GetAtt IngestFailureQueue.Arn
+              Condition:
+                ArnEquals:
+                  aws:SourceArn: !Sub 'arn:${AWS::Partition}:events:${AWS::Region}:${AWS::AccountId}:rule/thinkalpha-${Environment}-health-schedule'
+                StringEquals:
+                  aws:SourceAccount: !Ref 'AWS::AccountId'
+            - !Ref 'AWS::NoValue'
+  IotErrorRole:
+    Type: AWS::IAM::Role
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Give the IoT error action write access to one encrypted queue.
+        must: [Restrict trust to the exact telemetry and status rule ARNs.]
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: iot.amazonaws.com}
+            Action: sts:AssumeRole
+            Condition:
+              ArnEquals:
+                # Build these from RuleName values so the role does not depend on its callers.
+                aws:SourceArn:
+                  - !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:rule/thinkalpha_${Environment}_telemetry'
+                  - !Sub 'arn:${AWS::Partition}:iot:${AWS::Region}:${AWS::AccountId}:rule/thinkalpha_${Environment}_status'
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+      Policies:
+        - PolicyName: thinkalpha-iot-error-action
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt IngestFailureQueue.Arn
+  # Preserve the logical IDs of the old SAM-generated rules and invoke permissions.
+  TelemetryFunctionTelemetry:
+    Type: AWS::IoT::TopicRule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Route v1 telemetry and retain action failures.
+        must: [Keep the v1 topic filter and broker-derived receipt timestamp.]
+    Properties:
+      RuleName: !Sub 'thinkalpha_${Environment}_telemetry'
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT *, topic() AS ta_topic, timestamp() AS ta_received_ms FROM 'thinkalpha/+/telemetry'
+          WHERE isUndefined(ta_topic) AND isUndefined(ta_received_ms)
+        RuleDisabled: false
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt TelemetryFunction.Arn}
+        ErrorAction:
+          Sqs:
+            QueueUrl: !Ref IngestFailureQueue
+            RoleArn: !GetAtt IotErrorRole.Arn
+            UseBase64: false
+  TelemetryFunctionStatus:
+    Type: AWS::IoT::TopicRule
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Route v1 status and retain action failures.
+        must: [Keep the v1 topic filter and broker-derived receipt timestamp.]
+    Properties:
+      RuleName: !Sub 'thinkalpha_${Environment}_status'
+      TopicRulePayload:
+        AwsIotSqlVersion: '2016-03-23'
+        Sql: >-
+          SELECT *, topic() AS ta_topic, timestamp() AS ta_received_ms FROM 'thinkalpha/+/status'
+          WHERE isUndefined(ta_topic) AND isUndefined(ta_received_ms)
+        RuleDisabled: false
+        Actions:
+          - Lambda: {FunctionArn: !GetAtt TelemetryFunction.Arn}
+        ErrorAction:
+          Sqs:
+            QueueUrl: !Ref IngestFailureQueue
+            RoleArn: !GetAtt IotErrorRole.Arn
+            UseBase64: false
+  TelemetryFunctionTelemetryPermission:
+    Type: AWS::Lambda::Permission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Authorize the telemetry rule to invoke the ingest function.
+        must: [Scope invocation to the exact rule and project.]
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref TelemetryFunction
+      Principal: iot.amazonaws.com
+      SourceArn: !GetAtt TelemetryFunctionTelemetry.Arn
+      SourceAccount: !Ref 'AWS::AccountId'
+  TelemetryFunctionStatusPermission:
+    Type: AWS::Lambda::Permission
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Authorize the status rule to invoke the ingest function.
+        must: [Scope invocation to the exact rule and project.]
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref TelemetryFunction
+      Principal: iot.amazonaws.com
+      SourceArn: !GetAtt TelemetryFunctionStatus.Arn
+      SourceAccount: !Ref 'AWS::AccountId'
+  OperationalAlertKey:
+    Type: AWS::KMS::Key
+    Condition: OperationalAlertsEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Encrypt SNS messages and explicitly grant CloudWatch alarm encryption.
+        must: [Keep the CloudWatch grant scoped to the project alarms.]
+    Properties:
+      Description: Encrypt ThinkAlpha operational alerts in SNS.
+      EnableKeyRotation: true
+      PendingWindowInDays: 30
+      KeyPolicy:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: DelegateAdministrationToProject
+            Effect: Allow
+            Principal:
+              AWS: !Sub 'arn:${AWS::Partition}:iam::${AWS::AccountId}:root'
+            Action: 'kms:*'
+            Resource: '*'
+          - Sid: AllowThinkAlphaCloudWatchAlarms
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: ['kms:GenerateDataKey*', kms:Decrypt]
+            Resource: '*'
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:thinkalpha-${Environment}-*'
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+  OperationalAlertTopic:
+    Type: AWS::SNS::Topic
+    Condition: OperationalAlertsEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Distribute infrastructure and heartbeat alerts to approved recipients.
+        must: [Encrypt the topic and publish only operational signals.]
+    Properties:
+      TopicName: !Sub 'thinkalpha-${Environment}-operational-alerts'
+      KmsMasterKeyId: !GetAtt OperationalAlertKey.Arn
+  OperationalAlertTopicPolicy:
+    Type: AWS::SNS::TopicPolicy
+    Condition: OperationalAlertsEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Enforce HTTPS and allow matching same-project CloudWatch alarms to publish.
+        must: [Keep the source project and alarm ARN conditions.]
+    Properties:
+      Topics: [!Ref OperationalAlertTopic]
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          # SNS requires a unique Sid on every statement and rejects sns:* ("action out of service scope").
+          - Sid: DenyInsecureTransport
+            Effect: Deny
+            Principal: '*'
+            Action: [sns:AddPermission, sns:DeleteTopic, sns:GetTopicAttributes, sns:ListSubscriptionsByTopic,
+                     sns:Publish, sns:RemovePermission, sns:SetTopicAttributes, sns:Subscribe]
+            Resource: !Ref OperationalAlertTopic
+            Condition:
+              Bool: {aws:SecureTransport: 'false', aws:PrincipalIsAWSService: 'false'}
+          - Sid: AllowThinkAlphaAlarms
+            Effect: Allow
+            Principal: {Service: cloudwatch.amazonaws.com}
+            Action: sns:Publish
+            Resource: !Ref OperationalAlertTopic
+            Condition:
+              ArnLike:
+                aws:SourceArn: !Sub 'arn:${AWS::Partition}:cloudwatch:${AWS::Region}:${AWS::AccountId}:alarm:thinkalpha-${Environment}-*'
+              StringEquals:
+                aws:SourceAccount: !Ref 'AWS::AccountId'
+  OperationalAlertEmail:
+    Type: AWS::SNS::Subscription
+    Condition: AlertEmailConfigured
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Send confirmed optional email notifications to an approved operator.
+        must: [Only create a subscription when an address was provided.]
+    Properties:
+      Protocol: email
+      Endpoint: !Ref AlertEmail
+      TopicArn: !Ref OperationalAlertTopic
+  HealthLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: OperationalAlertsEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Retain bounded logs for scheduled health evaluation.
+        must: [Log operational outcomes without sensor payloads.]
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/thinkalpha-${Environment}-health-check'
+      RetentionInDays: !Ref LogRetentionDays
+  HealthRole:
+    Type: AWS::IAM::Role
+    Condition: OperationalAlertsEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Give health evaluation access to the bounded machine snapshots and alert path.
+        must: [Scope DynamoDB write access to dedicated operational state sort keys in application code.]
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: thinkalpha-health
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt HealthLogGroup.Arn
+              - Effect: Allow
+                Action: [dynamodb:GetItem, dynamodb:PutItem]
+                Resource: !GetAtt Metadata.Arn
+              - Effect: Allow
+                Action: sns:Publish
+                Resource: !Ref OperationalAlertTopic
+              - Effect: Allow
+                Action: ['kms:GenerateDataKey*', kms:Decrypt]
+                Resource: !GetAtt OperationalAlertKey.Arn
+                Condition:
+                  StringEquals:
+                    kms:ViaService: !Sub 'sns.${AWS::Region}.${AWS::URLSuffix}'
+              - Effect: Allow
+                Action: sqs:SendMessage
+                Resource: !GetAtt IngestFailureQueue.Arn
+  HealthFunction:
+    Type: AWS::Serverless::Function
+    Condition: OperationalAlertsEnabled
+    DependsOn: [HealthLogGroup, OperationalAlertTopicPolicy]
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Evaluate accepted machine status and publish deduplicated outage alerts.
+        must: [Keep the timeout below the health state reservation lease.]
+    Properties:
+      FunctionName: !Sub 'thinkalpha-${Environment}-health-check'
+      Handler: health_check.handler.lambda_handler
+      MemorySize: 256
+      Timeout: 20
+      Role: !GetAtt HealthRole.Arn
+      Environment:
+        Variables:
+          METADATA_TABLE: !Ref Metadata
+          ALERT_TOPIC_ARN: !Ref OperationalAlertTopic
+          MONITORED_MACHINE_IDS: !Ref MonitoredMachineIds
+          OFFLINE_THRESHOLD_SECONDS: !Ref OfflineThresholdSeconds
+          ALERT_COOLDOWN_SECONDS: !Ref AlertCooldownSeconds
+      EventInvokeConfig:
+        MaximumEventAgeInSeconds: 120
+        MaximumRetryAttempts: 1
+        DestinationConfig:
+          OnFailure:
+            Type: SQS
+            Destination: !GetAtt IngestFailureQueue.Arn
+  HealthSchedule:
+    Type: AWS::Events::Rule
+    Condition: OperationalAlertsEnabled
+    DependsOn: IngestFailureQueuePolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Evaluate heartbeat freshness without waiting for incoming traffic.
+        must: [Keep retries bounded and direct invocation failures to the failure queue.]
+    Properties:
+      Name: !Sub 'thinkalpha-${Environment}-health-schedule'
+      ScheduleExpression: !If [HealthEveryMinute, 'rate(1 minute)', !Sub 'rate(${HealthCheckIntervalMinutes} minutes)']
+      State: ENABLED
+      Targets:
+        - Id: EvaluateHealth
+          Arn: !GetAtt HealthFunction.Arn
+          DeadLetterConfig:
+            Arn: !GetAtt IngestFailureQueue.Arn
+          RetryPolicy:
+            MaximumEventAgeInSeconds: 120
+            MaximumRetryAttempts: 2
+  HealthSchedulePermission:
+    Type: AWS::Lambda::Permission
+    Condition: OperationalAlertsEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Permit only the scheduled rule to invoke health evaluation.
+        must: [Keep both exact rule ARN and project scoping.]
+    Properties:
+      Action: lambda:InvokeFunction
+      FunctionName: !Ref HealthFunction
+      Principal: events.amazonaws.com
+      SourceArn: !GetAtt HealthSchedule.Arn
+      SourceAccount: !Ref 'AWS::AccountId'
+  RawErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Detect raw function errors and timeouts.
+        must: [Use the raw function metric dimension and treat idle metrics as healthy.]
+    Properties:
+      AlarmName: !Sub 'thinkalpha-${Environment}-raw-errors'
+      AlarmDescription: Raw Lambda invocation errors. Check the raw queue and worker logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref RawFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [OperationalAlertsEnabled, [!Ref OperationalAlertTopic], !Ref 'AWS::NoValue']
+  TelemetryErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Detect execution failures after MQTT messages reach Lambda.
+        must: [Use the telemetry function metric dimension.]
+    Properties:
+      AlarmName: !Sub 'thinkalpha-${Environment}-telemetry-errors'
+      AlarmDescription: Telemetry Lambda invocation errors. Check the ingest failure queue and logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref TelemetryFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [OperationalAlertsEnabled, [!Ref OperationalAlertTopic], !Ref 'AWS::NoValue']
+  HealthErrorsAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: OperationalAlertsEnabled
+    DependsOn: OperationalAlertTopicPolicy
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Detect errors in the scheduled heartbeat evaluator.
+        must: [Keep the alarm conditional on the health function.]
+    Properties:
+      AlarmName: !Sub 'thinkalpha-${Environment}-health-errors'
+      AlarmDescription: Health Lambda invocation errors. Check the ingest failure queue and logs.
+      Namespace: AWS/Lambda
+      MetricName: Errors
+      Dimensions: [{Name: FunctionName, Value: !Ref HealthFunction}]
+      Statistic: Sum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: [!Ref OperationalAlertTopic]
+  RawQueueAgeAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Detect a sustained raw processing backlog.
+        must: [Keep the alarm on the source queue instead of the raw dead-letter queue.]
+    Properties:
+      AlarmName: !Sub 'thinkalpha-${Environment}-raw-queue-age'
+      AlarmDescription: The oldest raw queue message has exceeded the limit for two periods.
+      Namespace: AWS/SQS
+      MetricName: ApproximateAgeOfOldestMessage
+      Dimensions: [{Name: QueueName, Value: !GetAtt BlockQueue.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 2
+      Threshold: !Ref QueueAgeAlarmSeconds
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [OperationalAlertsEnabled, [!Ref OperationalAlertTopic], !Ref 'AWS::NoValue']
+  RawDeadLetterAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Surface exhausted raw message retries.
+        must: [Monitor visible messages directly on the raw dead-letter queue.]
+    Properties:
+      AlarmName: !Sub 'thinkalpha-${Environment}-raw-dead-letter'
+      AlarmDescription: Raw dead-letter queue contains visible messages.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt DeadLetterQueue.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [OperationalAlertsEnabled, [!Ref OperationalAlertTopic], !Ref 'AWS::NoValue']
+  IngestFailureAlarm:
+    Type: AWS::CloudWatch::Alarm
+    Condition: MonitoringEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Surface IoT action failures and exhausted async retries.
+        must: [Inspect captured events through restricted access before any replay.]
+    Properties:
+      AlarmName: !Sub 'thinkalpha-${Environment}-ingest-failures'
+      AlarmDescription: The ingest failure queue contains visible messages.
+      Namespace: AWS/SQS
+      MetricName: ApproximateNumberOfMessagesVisible
+      Dimensions: [{Name: QueueName, Value: !GetAtt IngestFailureQueue.QueueName}]
+      Statistic: Maximum
+      Period: 60
+      EvaluationPeriods: 1
+      Threshold: 1
+      ComparisonOperator: GreaterThanOrEqualToThreshold
+      TreatMissingData: notBreaching
+      AlarmActions: !If [OperationalAlertsEnabled, [!Ref OperationalAlertTopic], !Ref 'AWS::NoValue']
+  ApiLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HttpApiEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Retain sanitized Lambda request outcomes for a bounded period.
+        must: [Keep payloads and identity material out of logs.]
+    Properties:
+      LogGroupName: !Sub '/aws/lambda/thinkalpha-${Environment}-api'
+      RetentionInDays: !Ref LogRetentionDays
+  ApiAccessLogGroup:
+    Type: AWS::Logs::LogGroup
+    Condition: HttpApiEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Retain gateway latency and response status for development measurements.
+        must: [Exclude paths with substituted IDs, caller identities and query strings.]
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/thinkalpha-${Environment}-http-api'
+      RetentionInDays: !Ref LogRetentionDays
+  ApiRole:
+    Type: AWS::IAM::Role
+    Condition: HttpApiEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Give the HTTP Lambda only required DynamoDB reads and access to its own logs.
+        must: [Restrict Query to the exact selected indexes and grant no data writes.]
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal: {Service: lambda.amazonaws.com}
+            Action: sts:AssumeRole
+      Policies:
+        - PolicyName: thinkalpha-api-read
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action: dynamodb:GetItem
+                Resource: !GetAtt Metadata.Arn
+              - Effect: Allow
+                Action: dynamodb:Query
+                Resource:
+                  - !Sub '${Events.Arn}/index/TelemetryByTime'
+                  - !Sub '${Blocks.Arn}/index/BlocksByExperiment'
+              - Effect: Allow
+                Action: [logs:CreateLogStream, logs:PutLogEvents]
+                Resource: !GetAtt ApiLogGroup.Arn
+  ThinkAlphaHttpApi:
+    Type: AWS::Serverless::HttpApi
+    Condition: HttpApiEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Expose versioned read routes over an IAM-authenticated development HTTP API.
+        must: [Require authentication on every route and retain bounded throttling and logging.]
+    Properties:
+      StageName: !Ref Environment
+      Auth:
+        EnableIamAuthorizer: true
+        DefaultAuthorizer: AWS_IAM
+      DefaultRouteSettings:
+        ThrottlingBurstLimit: 10
+        ThrottlingRateLimit: 5
+      AccessLogSettings:
+        DestinationArn: !GetAtt ApiAccessLogGroup.Arn
+        Format: >-
+          {"request_id":"$context.requestId","route":"$context.routeKey","status":"$context.status","response_bytes":"$context.responseLength","response_ms":"$context.responseLatency","integration_ms":"$context.integrationLatency"}
+  ApiFunction:
+    Type: AWS::Serverless::Function
+    Condition: HttpApiEnabled
+    Metadata:
+      com.aws.cloudformation.Context:
+        why: Project validated ingestion reads through a separate Lambda and scoped principal grants.
+        must: [Keep payload format 2.0 and refuse access outside the caller's machine grants.]
+    DependsOn: ApiLogGroup
+    Properties:
+      FunctionName: !Sub 'thinkalpha-${Environment}-api'
+      Handler: api.handler.lambda_handler
+      Role: !GetAtt ApiRole.Arn
+      MemorySize: 256
+      Timeout: 15
+      Environment:
+        Variables:
+          PROJECT_ID: !Ref 'AWS::AccountId'
+          MACHINE_IDS: !Ref MonitoredMachineIds
+          READER_GRANTS: !Ref ApiReaderGrants
+          CURSOR_KEY: !Ref ApiCursorKey
+          MAX_PAGE_SIZE: !Ref ApiMaxPageSize
+          OFFLINE_THRESHOLD_SECONDS: !Ref OfflineThresholdSeconds
+          EVENT_TABLE: !Ref Events
+          METADATA_TABLE: !Ref Metadata
+          BLOCK_TABLE: !Ref Blocks
+      Events:
+        Health:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ThinkAlphaHttpApi
+            Path: /v1/health
+            Method: GET
+            PayloadFormatVersion: '2.0'
+        Machines:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ThinkAlphaHttpApi
+            Path: /v1/machines
+            Method: GET
+            PayloadFormatVersion: '2.0'
+        Status:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ThinkAlphaHttpApi
+            Path: /v1/machines/{machine_id}/status
+            Method: GET
+            PayloadFormatVersion: '2.0'
+        LatestTelemetry:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ThinkAlphaHttpApi
+            Path: /v1/machines/{machine_id}/telemetry/latest
+            Method: GET
+            PayloadFormatVersion: '2.0'
+        Telemetry:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ThinkAlphaHttpApi
+            Path: /v1/machines/{machine_id}/telemetry
+            Method: GET
+            PayloadFormatVersion: '2.0'
+        Blocks:
+          Type: HttpApi
+          Properties:
+            ApiId: !Ref ThinkAlphaHttpApi
+            Path: /v1/machines/{machine_id}/experiments/{experiment_id}/blocks
+            Method: GET
+            PayloadFormatVersion: '2.0'
+Outputs:
+  BlockQueueArn:
+    Description: Destination ARN for an externally managed bucket notification.
+    Value: !GetAtt BlockQueue.Arn
+  IngestFailureQueueArn:
+    Description: IoT rule action, async Lambda and schedule failure destination.
+    Value: !GetAtt IngestFailureQueue.Arn
+  OperationalAlertTopicArn:
+    Condition: OperationalAlertsEnabled
+    Description: Encrypted topic for operational notifications.
+    Value: !Ref OperationalAlertTopic
+  HttpApiUrl:
+    Condition: HttpApiEnabled
+    Description: Base URL for the SigV4-authenticated ThinkAlpha HTTP API.
+    Value: !Sub 'https://${ThinkAlphaHttpApi}.execute-api.${AWS::Region}.${AWS::URLSuffix}/${Environment}'

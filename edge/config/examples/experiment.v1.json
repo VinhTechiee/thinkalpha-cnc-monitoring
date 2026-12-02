@@ -1,0 +1,16 @@
+{
+  "SchemaVersion": 1,
+  "ExperimentId": "exp-001",
+  "ToolId": "tool-07",
+  "WorkpieceId": null,
+  "SpindleSpeedRpm": 6000,
+  "FeedRateMmMin": 400,
+  "FeedPerToothMm": null,
+  "AxialDepthMm": 1.0,
+  "RadialDepthMm": 3.0,
+  "ToothCount": null,
+  "ToolDiameterMm": null,
+  "WorkpieceMaterial": null,
+  "CuttingConditionId": null,
+  "CuttingState": "unknown"
+}

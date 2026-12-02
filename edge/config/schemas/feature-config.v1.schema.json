@@ -1,0 +1,26 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ThinkAlpha feature configuration v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "SchemaVersion", "FeatureConfigId", "Features", "FilterConfigId",
+    "FeatureWindowMs", "FeatureOverlapPercent", "ModelVersion"
+  ],
+  "properties": {
+    "SchemaVersion": {"type": "integer", "const": 1},
+    "FeatureConfigId": {"$ref": "#/$defs/id"},
+    "Features": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": {"enum": [
+        "Mean", "RMS", "Peak", "PeakToPeak", "Kurtosis", "FFT", "PSD", "TPF", "CuttingSegmentation"
+      ]}
+    },
+    "FilterConfigId": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "FeatureWindowMs": {"type": "integer", "minimum": 1},
+    "FeatureOverlapPercent": {"type": "number", "minimum": 0, "exclusiveMaximum": 100},
+    "ModelVersion": {"type": ["string", "null"], "minLength": 1, "maxLength": 128}
+  },
+  "$defs": {"id": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"}}
+}

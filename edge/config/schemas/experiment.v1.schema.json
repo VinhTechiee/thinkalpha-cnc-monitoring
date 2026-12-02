@@ -1,0 +1,33 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ThinkAlpha experiment metadata v1",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "SchemaVersion", "ExperimentId", "ToolId", "WorkpieceId", "SpindleSpeedRpm",
+    "FeedRateMmMin", "FeedPerToothMm", "AxialDepthMm", "RadialDepthMm", "ToothCount",
+    "ToolDiameterMm", "WorkpieceMaterial", "CuttingConditionId", "CuttingState"
+  ],
+  "properties": {
+    "SchemaVersion": {"type": "integer", "const": 1},
+    "ExperimentId": {"$ref": "#/$defs/id"},
+    "ToolId": {"$ref": "#/$defs/id"},
+    "WorkpieceId": {"$ref": "#/$defs/optionalId"},
+    "SpindleSpeedRpm": {"$ref": "#/$defs/optionalMeasurement"},
+    "FeedRateMmMin": {"$ref": "#/$defs/optionalMeasurement"},
+    "FeedPerToothMm": {"$ref": "#/$defs/optionalMeasurement"},
+    "AxialDepthMm": {"$ref": "#/$defs/optionalMeasurement"},
+    "RadialDepthMm": {"$ref": "#/$defs/optionalMeasurement"},
+    "ToothCount": {"type": ["integer", "null"], "minimum": 1},
+    "ToolDiameterMm": {"type": ["number", "null"], "exclusiveMinimum": 0},
+    "WorkpieceMaterial": {"type": ["string", "null"], "minLength": 1},
+    "CuttingConditionId": {"$ref": "#/$defs/optionalId"},
+    "CuttingState": {"enum": ["unknown", "idle", "cutting", "transition"]},
+    "ToolWearVBMm": {"type": "number", "minimum": 0}
+  },
+  "$defs": {
+    "id": {"type": "string", "pattern": "^[a-z0-9-]{1,64}$"},
+    "optionalId": {"anyOf": [{"$ref": "#/$defs/id"}, {"type": "null"}]},
+    "optionalMeasurement": {"type": ["number", "null"], "minimum": 0}
+  }
+}

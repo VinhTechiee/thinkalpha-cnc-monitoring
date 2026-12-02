@@ -1,0 +1,9 @@
+{
+  "SchemaVersion": 1,
+  "FeatureConfigId": "tpf-v1",
+  "Features": ["TPF"],
+  "FilterConfigId": null,
+  "FeatureWindowMs": 1000,
+  "FeatureOverlapPercent": 0,
+  "ModelVersion": null
+}
